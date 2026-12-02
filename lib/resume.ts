@@ -1,6 +1,7 @@
 import "server-only";
 import { supabase } from "@/lib/supabase";
 import type { Resume } from "@/lib/types";
+import { forgetRejectedJobs } from "@/lib/discovered-jobs";
 
 const MAX_RESUME_LENGTH = 50000;
 const MAX_REQUEST_LENGTH = 2000;
@@ -89,7 +90,19 @@ export async function saveResume(input: ResumeInput): Promise<Resume> {
       .select(COLUMNS)
       .single();
 
-    if (error) throw new Error(error.message);
+      if (error) throw new Error(error.message);
+
+    const changed =
+      existing.content !== input.content ||
+      (existing.special_request ?? "") !== input.specialRequest;
+    if (changed) {
+      try {
+        await forgetRejectedJobs();
+      } catch (err) {
+        console.error(err);
+      }
+    }
+
     return toResume(data as unknown as ResumeRow);
   }
 

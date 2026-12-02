@@ -57,7 +57,7 @@ export type ExistingJob = {
   company: string;
   fingerprint: string;
   contentHash: string | null;
-  notifiedAt: Date;
+  evaluatedAt: Date;
 };
 
 export type DedupeDecision =
@@ -105,7 +105,7 @@ export function decideJobAction(
 
   // Step 2: new id, but the same job may have been reposted
   if (byFingerprint) {
-    const ageInDays = (now.getTime() - byFingerprint.notifiedAt.getTime()) / MS_PER_DAY;
+    const ageInDays = (now.getTime() - byFingerprint.evaluatedAt.getTime()) / MS_PER_DAY;
 
     if (ageInDays < REPOST_AFTER_DAYS) {
       return {

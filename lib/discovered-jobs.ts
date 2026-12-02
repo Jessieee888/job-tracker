@@ -19,23 +19,47 @@ export type DiscoveredJob = {
   url: string;
 };
 
-const LOOKUP_COLUMNS = "id, company, fingerprint, content_hash, notified_at";
+export type JobOutcome =
+  | { kind: "rejected_embeddings" }
+  | { kind: "rejected_llm" }
+  | { kind: "shown"; scoring: { score: number; details: string } | null };
 
-type LookupRow = {
+type StoredOutcome = "rejected_embeddings" | "rejected_llm" | "shown";
+
+export type JobCheck =
+  | { status: "invalid"; reason: string }
+  | { status: "skip"; reason: string }
+  | {
+      status: "evaluate";
+      reason: string;
+      job: DiscoveredJob;
+      decision: Extract<DedupeDecision, { action: "insert" | "update" | "replace" }>;
+      fingerprint: string;
+      contentHash: string;
+      applicationId: number | null;
+    };
+
+export type EvaluateCheck = Extract<JobCheck, { status: "evaluate" }>;
+
+const LEDGER_COLUMNS = "id, company, fingerprint, content_hash, evaluated_at, outcome, application_id";
+
+type LedgerRow = {
   id: number;
   company: string;
-  fingerprint: string | null;
-  content_hash: string | null;
-  notified_at: string | null;
+  fingerprint: string;
+  content_hash: string;
+  evaluated_at: string;
+  outcome: StoredOutcome;
+  application_id: number | null;
 };
 
-function toExistingJob(row: LookupRow): ExistingJob {
+function toExistingJob(row: LedgerRow): ExistingJob {
   return {
     id: row.id,
     company: row.company,
-    fingerprint: row.fingerprint ?? "",
+    fingerprint: row.fingerprint,
     contentHash: row.content_hash,
-    notifiedAt: row.notified_at ? new Date(row.notified_at) : new Date(0),
+    evaluatedAt: new Date(row.evaluated_at),
   };
 }
 
@@ -59,53 +83,100 @@ function findProblem(job: DiscoveredJob): string | null {
   return null;
 }
 
-async function findByExternalId(externalId: string): Promise<ExistingJob | null> {
+async function findLedgerByExternalId(externalId: string): Promise<LedgerRow | null> {
   const { data, error } = await supabase
-    .from("applications")
-    .select(LOOKUP_COLUMNS)
+    .from("seen_jobs")
+    .select(LEDGER_COLUMNS)
     .eq("source", SOURCE)
     .eq("external_id", externalId)
     .maybeSingle();
 
   if (error) throw new Error(error.message);
-  return data ? toExistingJob(data as unknown as LookupRow) : null;
+  return data as unknown as LedgerRow | null;
 }
 
-async function findByFingerprint(fingerprint: string): Promise<ExistingJob | null> {
+async function findLedgerByFingerprint(fingerprint: string): Promise<LedgerRow | null> {
   const { data, error } = await supabase
-    .from("applications")
-    .select(LOOKUP_COLUMNS)
+    .from("seen_jobs")
+    .select(LEDGER_COLUMNS)
     .eq("fingerprint", fingerprint)
-    .order("notified_at", { ascending: false, nullsFirst: false })
+    .order("evaluated_at", { ascending: false })
     .limit(1)
     .maybeSingle();
 
   if (error) throw new Error(error.message);
-  return data ? toExistingJob(data as unknown as LookupRow) : null;
+  return data as unknown as LedgerRow | null;
 }
 
-async function insertJob(job: DiscoveredJob, fingerprint: string, contentHash: string) {
-  const { error } = await supabase.from("applications").insert({
-    company: job.company,
-    role: job.title,
-    description: job.description,
-    url: job.url,
-    source: SOURCE,
-    external_id: job.externalId,
+export async function checkJob(input: DiscoveredJob): Promise<JobCheck> {
+  const job = cleanJob(input);
+
+  const problem = findProblem(job);
+  if (problem) return { status: "invalid", reason: `Invalid job data: ${problem}` };
+
+  const fingerprint = makeFingerprint(job.company, job.title, job.location);
+  const contentHash = makeContentHash(job.title, job.description);
+
+  const byIdRow = await findLedgerByExternalId(job.externalId);
+  const byFingerprintRow = byIdRow ? null : await findLedgerByFingerprint(fingerprint);
+
+  const decision = decideJobAction(
+    job,
+    byIdRow ? toExistingJob(byIdRow) : null,
+    byFingerprintRow ? toExistingJob(byFingerprintRow) : null
+  );
+
+  if (decision.action === "skip") {
+    return { status: "skip", reason: decision.reason };
+  }
+
+  if (
+    decision.action === "update" &&
+    byIdRow &&
+    byIdRow.outcome === "shown" &&
+    byIdRow.application_id === null
+  ) {
+    return { status: "skip", reason: "You deleted this job earlier, so it stays hidden" };
+  }
+
+  return {
+    status: "evaluate",
+    reason: decision.reason,
+    job,
+    decision,
     fingerprint,
-    content_hash: contentHash,
-    notified_at: new Date().toISOString(),
-  });
+    contentHash,
+    applicationId: decision.action === "update" ? (byIdRow?.application_id ?? null) : null,
+  };
+}
+
+async function insertApplication(
+  job: DiscoveredJob,
+  scoring: { score: number; details: string } | null
+): Promise<number> {
+  const { data, error } = await supabase
+    .from("applications")
+    .insert({
+      company: job.company,
+      role: job.title,
+      description: job.description,
+      url: job.url,
+      source: SOURCE,
+      match_score: scoring ? scoring.score : null,
+      match_details: scoring ? scoring.details : null,
+    })
+    .select("id")
+    .single();
 
   if (error) throw new Error(error.message);
+  return (data as unknown as { id: number }).id;
 }
 
-async function updateJob(
+async function refreshApplication(
   id: number,
   job: DiscoveredJob,
-  fingerprint: string,
-  contentHash: string
-) {
+  scoring: { score: number; details: string } | null
+): Promise<void> {
   const { error } = await supabase
     .from("applications")
     .update({
@@ -113,55 +184,68 @@ async function updateJob(
       role: job.title,
       description: job.description,
       url: job.url,
-      fingerprint,
-      content_hash: contentHash,
-      match_score: null,
-      match_details: null,
+      match_score: scoring ? scoring.score : null,
+      match_details: scoring ? scoring.details : null,
     })
     .eq("id", id);
 
   if (error) throw new Error(error.message);
 }
 
-async function releaseExternalId(id: number) {
-  const { error } = await supabase
-    .from("applications")
-    .update({ external_id: null })
-    .eq("id", id);
+async function releaseLedgerId(id: number): Promise<void> {
+  const { error } = await supabase.from("seen_jobs").update({ external_id: null }).eq("id", id);
 
   if (error) throw new Error(error.message);
 }
 
-export async function processDiscoveredJob(input: DiscoveredJob): Promise<DedupeDecision> {
-  const job = cleanJob(input);
+export async function saveOutcome(check: EvaluateCheck, outcome: JobOutcome): Promise<void> {
+  const { job, decision, fingerprint, contentHash } = check;
 
-  const problem = findProblem(job);
-  if (problem) {
-    return { action: "skip", reason: `Invalid job data: ${problem}` };
+  let applicationId = check.applicationId;
+
+  if (outcome.kind === "shown") {
+    if (applicationId === null) {
+      applicationId = await insertApplication(job, outcome.scoring);
+    } else {
+      await refreshApplication(applicationId, job, outcome.scoring);
+    }
   }
 
-  const fingerprint = makeFingerprint(job.company, job.title, job.location);
-  const contentHash = makeContentHash(job.title, job.description);
+  const storedOutcome: StoredOutcome =
+    outcome.kind === "shown" || applicationId !== null ? "shown" : outcome.kind;
 
-  const byId = await findByExternalId(job.externalId);
-  const byFingerprint = byId ? null : await findByFingerprint(fingerprint);
+  const values = {
+    company: job.company,
+    title: job.title,
+    location: job.location,
+    fingerprint,
+    content_hash: contentHash,
+    outcome: storedOutcome,
+    application_id: applicationId,
+    evaluated_at: new Date().toISOString(),
+  };
 
-  const decision = decideJobAction(job, byId, byFingerprint);
-
-  switch (decision.action) {
-    case "skip":
-      break;
-    case "insert":
-      await insertJob(job, fingerprint, contentHash);
-      break;
-    case "update":
-      await updateJob(decision.id, job, fingerprint, contentHash);
-      break;
-    case "replace":
-      await releaseExternalId(decision.detachId);
-      await insertJob(job, fingerprint, contentHash);
-      break;
+  if (decision.action === "update") {
+    const { error } = await supabase.from("seen_jobs").update(values).eq("id", decision.id);
+    if (error) throw new Error(error.message);
+    return;
   }
 
-  return decision;
+  if (decision.action === "replace") {
+    await releaseLedgerId(decision.detachId);
+  }
+
+  const { error } = await supabase
+    .from("seen_jobs")
+    .insert({ ...values, source: SOURCE, external_id: job.externalId });
+  if (error) throw new Error(error.message);
+}
+
+export async function forgetRejectedJobs(): Promise<void> {
+  const { error } = await supabase
+    .from("seen_jobs")
+    .delete()
+    .in("outcome", ["rejected_embeddings", "rejected_llm"]);
+
+  if (error) throw new Error(error.message);
 }
